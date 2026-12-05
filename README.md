@@ -11,7 +11,8 @@ venv\Scripts\activate        # Windows
 pip install -r requirements.txt
 ```
 
-No FFmpeg installation is required; decoding uses OpenCV. Python 3.10+.
+No FFmpeg installation is required; decoding uses OpenCV. Python 3.9+ (tested
+on 3.11).
 
 ## Run
 
@@ -20,12 +21,14 @@ Three ways in, same application:
 | How | Command | Needs Python? |
 | --- | --- | --- |
 | Double-click the exe | `VideoDuplicateFinder.exe` | No |
-| Double-click the launcher | `run_video_duplicate_finder.bat` (uses the exe, else the venv) | No |
+| Double-click the launcher | `run_video_duplicate_finder.bat` (exe first, then venv, then system Python) | Only if the exe is absent |
 | From source | `venv\Scripts\python.exe src\main.py` | Yes |
 
-The exe is a one-file PyInstaller build (~95 MB). It reads and writes the same
-cache database, thumbnails and quarantine folder as the source version, so you
-can switch between them without losing anything.
+The exe is a one-file PyInstaller build (~95 MB). It is **not committed to this
+repository** (binary, and it changes on every build) — build it with the command
+below if you want one. It reads and writes the same cache database, thumbnails
+and quarantine folder as the source version, so you can switch between them
+without losing anything.
 
 Rebuild it after changing code:
 
@@ -38,17 +41,19 @@ venv\Scripts\pyinstaller.exe main.spec --noconfirm --clean --distpath .
 parent folder instead of starting empty.
 
 The cache database (`video_duplicates.db`), `thumbnails/` and `.quarantine/`
-always live next to the executable (or next to `src/` when running from
-source), never in the current working directory.
+always live next to the executable, or in the project root one level above
+`src/` when running from source — never in the current working directory.
 
 1. Choose the folder to scan.
-2. Adjust the similarity threshold (default `0.85`).
+2. Adjust the similarity threshold (default `0.85`, range `0.60 – 0.99`).
 3. Pick the comparison scope: **this folder only** (default) or
    **Compare with entire library** (every file already in the cache).
-4. **Start Scan**. Cached files are re-used unless they changed.
-5. Review groups; each group keeps the highest-quality copy and flags the rest.
-6. Delete through **Delete File** / **Auto-Delete Lower Quality**. Files go to
-   the Recycle Bin and every action is written to a CSV manifest.
+4. Optionally change **Worker threads** (default `min(4, cores)`).
+5. **Start Scan**. Cached files are re-used unless they changed.
+6. Review groups; each group keeps the highest-quality copy and flags the rest.
+7. Delete through **Delete File** (one row), **Auto-Delete Lower Quality** (one
+   group) or **Delete All Low Quality** (every ticked group). Files go to the
+   Recycle Bin and every action is written to a CSV manifest.
 
 ### Adjusting the threshold without rescanning
 
@@ -56,9 +61,10 @@ The scan keeps every scored pair, including pairs below the threshold, so the
 slider can be moved after the scan finishes. Dragging it re-filters and
 re-groups the existing results instantly; no file is read again.
 
-Each group header shows the file count, the space that would be freed, and the
-similarity range. Each row shows its own similarity to the kept file, the
-quality score, resolution, size and duration — so the decision stays with you.
+The group row shows the file count, the space that would be freed and whether
+the durations match; its **Similarity** cell holds the range of scores inside
+the group. Each child row shows its own similarity to the kept file, the quality
+score, resolution, size and duration — so the decision stays with you.
 
 ### Comparison scopes
 
@@ -72,6 +78,16 @@ Library comparison uses the cache, so it only knows about files scanned by the
 current signature version (`v5`). Legacy rows are re-hashed on their next scan
 instead of being compared with the wrong algorithm.
 
+### Other controls
+
+| Control | What it does | Cost |
+| --- | --- | --- |
+| **Clear Cache** | drops every cached signature | the next scan re-hashes everything |
+| **Generate Thumbnails** | builds previews for the current results only, existing ones are skipped | opens each video once |
+| **Compare Database** | compares everything already cached, no folder needed | reads signatures only, never videos |
+| **Database Stats** | file count, missing count, total size | instant |
+| **Clean Database** | removes rows for missing files and orphaned thumbnails | one `stat` per cached path |
+
 ## How detection works
 
 | Stage | What happens |
@@ -80,7 +96,7 @@ instead of being compared with the wrong algorithm.
 | Signature | dHash + pHash + aHash + wHash per frame, 64 bits each (`v5:` format) |
 | Candidate search | Duration blocking (1 s buckets), then 16-bit band LSH |
 | Verification | Bit-level Hamming distance, weighted 0.35/0.35/0.15/0.15 |
-| Grouping | Star groups centred on the copy that will be kept |
+| Grouping | Star groups centred on the best-ranked copy |
 
 Why this matters: the comparison is bit-level, not hex-character level, so a
 single bit difference costs 1/64 instead of 1/16. Duration is part of the
@@ -93,9 +109,10 @@ scored within 0.005 of each other on real re-encodes. 16-bit LSH bands replace
 the redundancy that the extra frames used to provide — 32-bit bands missed 58%
 of copies that still scored 0.92.
 
-Every pair inside a group has a verified similarity edge to the kept file.
-Groups where durations differ by more than 2 seconds are unchecked by default
-and skipped by batch deletion.
+Every member of a group has a verified similarity edge to that group's centre,
+and the centre is normally the copy that will be kept. Groups where durations
+differ by more than 2 seconds are unchecked by default and skipped by batch
+deletion.
 
 A chain such as `A~B~C~D` cannot be covered by non-overlapping stars, so the
 files left over get their own group centred on the copy they were actually
@@ -206,6 +223,8 @@ src/
 └── main.py                  # entry point
 tests/                       # pytest suite (no video files required)
 main.spec                    # PyInstaller build definition
+FIXES.md                     # what was fixed, in order, with measurements
+PROJECT_REVIEW.md            # audit snapshot taken before the fixes
 ```
 
 ## Tests

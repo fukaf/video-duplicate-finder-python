@@ -10,3 +10,6 @@ imagehash>=4.3.1
 
 # Testing
 pytest>=7.0.0
+
+# Packaging (only needed to build VideoDuplicateFinder.exe)
+pyinstaller>=6.0
