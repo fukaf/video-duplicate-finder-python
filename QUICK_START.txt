@@ -1,0 +1,88 @@
+╔════════════════════════════════════════════════════════════════╗
+║          VIDEO DUPLICATE FINDER - QUICK START CARD            ║
+╚════════════════════════════════════════════════════════════════╝
+
+📍 FASTEST WAY TO GET STARTED:
+   1. Double-click: VideoDuplicateFinder.exe
+   2. Pick a folder, press Start Scan
+   3. Review the groups, delete what you don't need
+
+   No Python needed for the exe. Everything (cache, thumbnails,
+   deletion log) is kept in the same folder as the exe.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🚀 LAUNCH OPTIONS:
+
+   ⭐ VideoDuplicateFinder.exe
+      → Packaged build, double-click to run
+      → Recommended for normal use
+
+   🔧 run_video_duplicate_finder.bat
+      → Uses the exe when present, otherwise the venv
+      → Handy if the exe is missing or you edit the code
+
+   🐍 From source (developers)
+      → venv\Scripts\python.exe src\main.py
+      → Needs: pip install -r requirements.txt
+
+   🔇 run_video_duplicate_finder_silent.vbs
+      → Launches the .bat without a console window
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🛠️ SHORTCUT CREATORS:
+
+   ⭐ create_desktop_shortcut.bat
+      → One-click desktop shortcut creation
+      → No special permissions needed
+      → RECOMMENDED
+
+   🔹 create_desktop_shortcut.ps1
+      → PowerShell alternative
+      → May need execution policy changes
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🔁 REBUILDING THE EXE (after code changes):
+
+   venv\Scripts\pyinstaller.exe main.spec --noconfirm --clean --distpath .
+
+   The exe is ~95 MB and takes about a minute to build.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+📋 REQUIREMENTS:
+
+   Running the exe:      nothing else
+   Running from source:  Python 3.10+, pip install -r requirements.txt
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+❓ TROUBLESHOOTING:
+
+   "No module named 'gui'"
+   → The exe was built without pathex=['src'] in main.spec
+   → Rebuild with the command above
+
+   "Python not found"
+   → Only needed for source runs; the exe does not use Python
+
+   "Dependencies missing"
+   → Run: venv\Scripts\pip install -r requirements.txt
+
+   "My library looks empty"
+   → The cache lives next to the exe; a fresh folder starts empty
+   → Old signatures (v2) are re-hashed once after upgrading
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+📚 MORE HELP:
+   → README.md - install, usage, thresholds, performance
+   → FIXES.md - what was fixed and why
+   → DESKTOP_LAUNCHER_GUIDE.md - shortcuts and launchers
+
+╔════════════════════════════════════════════════════════════════╗
+║  💡 TIP: Create a shortcut, pin it to taskbar for instant    ║
+║      access to your video duplicate finder!                   ║
+╚════════════════════════════════════════════════════════════════╝
