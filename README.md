@@ -40,6 +40,24 @@ venv\Scripts\pyinstaller.exe main.spec --noconfirm --clean --distpath .
 `dist/` also works: when it has no database of its own it uses the one in the
 parent folder instead of starting empty.
 
+### Releasing
+
+1. Bump `__version__` in `src/version.py` and the four version numbers in
+   `version_info.txt`; add a `CHANGELOG.md` entry.
+2. Commit on `dev`, open a pull request, merge it into `main`.
+3. Tag the merge commit and push the tag:
+
+   ```bash
+   git tag -a v1.0.0 -m "Release 1.0.0"
+   git push origin v1.0.0
+   ```
+
+4. The **Release** workflow (`.github/workflows/release.yml`) runs the tests on
+   `windows-latest`, builds the exe, writes `SHA256SUMS.txt` and publishes both
+   to the GitHub Release. Nothing is built on a developer machine, so the asset
+   always matches the tag.
+5. Fast-forward `dev` to `main` so the two branches stay level.
+
 The cache database (`video_duplicates.db`), `thumbnails/` and `.quarantine/`
 always live next to the executable, or in the project root one level above
 `src/` when running from source — never in the current working directory.
@@ -220,11 +238,15 @@ src/
 │   ├── thumbnail.py         # thumbnail generation
 │   └── paths.py             # app root, cache/thumbnail/quarantine locations
 ├── gui/main_window.py       # tkinter interface
+├── version.py               # application version, must match the git tag
 └── main.py                  # entry point
 tests/                       # pytest suite (no video files required)
 main.spec                    # PyInstaller build definition
+version_info.txt             # Windows version resource embedded in the exe
+CHANGELOG.md                 # release notes per version
 FIXES.md                     # what was fixed, in order, with measurements
 PROJECT_REVIEW.md            # audit snapshot taken before the fixes
+.github/workflows/release.yml  # tag -> test -> build -> publish
 ```
 
 ## Tests

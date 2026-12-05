@@ -23,6 +23,7 @@ from core.deleter import SafeDeleter  # noqa: E402
 from core.grouper import group_duplicates  # noqa: E402
 from core.quality_analyzer import VideoQualityAnalyzer, enrich_metadata  # noqa: E402
 from core.scanner import ScanResult, VideoScanner  # noqa: E402
+from version import APP_NAME, __version__  # noqa: E402
 
 try:
     from PIL import Image, ImageTk
@@ -68,7 +69,7 @@ class TextHandler(logging.Handler):
 class MainWindow:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("Video Duplicate Finder")
+        self.root.title(f"{APP_NAME} {__version__}")
         self.root.geometry("1200x800")
 
         self.database = VideoDatabase()
