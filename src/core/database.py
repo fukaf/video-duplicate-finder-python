@@ -1,313 +1,389 @@
 # src/core/database.py
-import sqlite3
+"""SQLite cache for video signatures and metadata."""
+
+from __future__ import annotations
+
 import json
 import os
-from pathlib import Path
-from typing import Optional, Dict, List, Tuple
+import sqlite3
 from datetime import datetime
-import hashlib
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from .hasher import HASH_VERSION
+from .paths import APP_ROOT, DEFAULT_DB_PATH, THUMBNAIL_DIR
+
+__all__ = ["VideoDatabase", "DEFAULT_DB_PATH", "APP_ROOT"]
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_path TEXT NOT NULL UNIQUE,
+    file_hash TEXT,
+    file_size INTEGER,
+    file_modified TEXT,
+    file_created TEXT,
+    thumbnail_path TEXT,
+    scan_date TEXT,
+    metadata TEXT,
+    hash_version INTEGER,
+    duration_ms INTEGER
+)
+"""
+
+_UPSERT = """
+INSERT INTO files (
+    file_path, file_hash, file_size, file_modified, file_created,
+    scan_date, metadata, hash_version, duration_ms
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(file_path) DO UPDATE SET
+    file_hash = excluded.file_hash,
+    file_size = excluded.file_size,
+    file_modified = excluded.file_modified,
+    file_created = excluded.file_created,
+    scan_date = excluded.scan_date,
+    metadata = excluded.metadata,
+    hash_version = excluded.hash_version,
+    duration_ms = excluded.duration_ms
+"""
+
 
 class VideoDatabase:
-    """SQLite database for efficient video metadata and hash storage"""
-    
-    def __init__(self, db_path: str = "video_duplicates.db"):
-        self.db_path = db_path
+    """Persistent hash cache; one connection per operation, WAL enabled."""
+
+    def __init__(self, db_path: Optional[str] = None):
+        # Anchored to the project, not the current working directory.
+        self.db_path = db_path or DEFAULT_DB_PATH
         self._init_database()
-    
-    def _init_database(self):
-        """Initialize database with required tables"""
-        with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.cursor()
-            
-            # Files table for storing video metadata and hashes
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS files (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    file_path TEXT UNIQUE NOT NULL,
-                    file_hash TEXT,
-                    file_size INTEGER,
-                    file_modified TEXT,
-                    file_created TEXT,
-                    thumbnail_path TEXT,
-                    scan_date TEXT,
-                    metadata TEXT,
-                    UNIQUE(file_path)
-                )
-            ''')
-            
-            # Create index for fast hash lookups
-            cursor.execute('''
-                CREATE INDEX IF NOT EXISTS idx_file_hash ON files(file_hash)
-            ''')
-            
-            # Create index for fast path lookups
-            cursor.execute('''
-                CREATE INDEX IF NOT EXISTS idx_file_path ON files(file_path)
-            ''')
-            
-            # Duplicate groups table for storing duplicate relationships
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS duplicate_groups (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    group_hash TEXT NOT NULL,
-                    file1_path TEXT NOT NULL,
-                    file2_path TEXT NOT NULL,
-                    similarity_score REAL NOT NULL,
-                    scan_date TEXT,
-                    FOREIGN KEY (file1_path) REFERENCES files(file_path),
-                    FOREIGN KEY (file2_path) REFERENCES files(file_path)
-                )
-            ''')
-            
-            cursor.execute('''
-                CREATE INDEX IF NOT EXISTS idx_group_hash ON duplicate_groups(group_hash)
-            ''')
-            
+
+    # ------------------------------------------------------------------
+    # Schema
+    # ------------------------------------------------------------------
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    def _init_database(self) -> None:
+        with self._connect() as conn:
+            conn.execute(_SCHEMA)
+            self._migrate(conn)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_file_hash ON files(file_hash)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_duration_ms ON files(duration_ms)"
+            )
             conn.commit()
-    
-    def store_file_hash(self, file_path: str, file_hash: str, file_info: Dict):
-        """Store file hash and metadata"""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                
-                cursor.execute('''
-                    INSERT OR REPLACE INTO files 
-                    (file_path, file_hash, file_size, file_modified, file_created, scan_date, metadata)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    file_path,
-                    file_hash,
-                    file_info.get('size', 0),
-                    file_info.get('modified', ''),
-                    file_info.get('created', ''),
-                    datetime.now().isoformat(),
-                    json.dumps(file_info)
-                ))
-                
-                conn.commit()
-                
-        except Exception as e:
-            print(f"Error storing file hash for {file_path}: {e}")
-    
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after the first release."""
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+        if "hash_version" not in existing:
+            conn.execute("ALTER TABLE files ADD COLUMN hash_version INTEGER")
+        if "duration_ms" not in existing:
+            conn.execute("ALTER TABLE files ADD COLUMN duration_ms INTEGER")
+        # Old rows have no version; marking them v0 forces a re-hash.
+        conn.execute("UPDATE files SET hash_version = 0 WHERE hash_version IS NULL")
+        # This table was written once and never read; groups are recomputed
+        # from signatures on every comparison.
+        conn.execute("DROP TABLE IF EXISTS duplicate_groups")
+        VideoDatabase._normalise_paths(conn)
+
+    @staticmethod
+    def _normalise_paths(conn: sqlite3.Connection) -> None:
+        """Rewrite ``F:/a/b`` to ``F:\\a\\b`` and merge the resulting duplicates.
+
+        Earlier releases joined path fragments with ``/`` while the scanner
+        stores ``os.path.normpath`` output, so the same file could sit in the
+        table twice. A second row is harmless for lookups by exact path, but
+        it makes the directory prefix filter miss the ``/`` variant, which
+        silently disabled the cache and re-hashed every file on every scan.
+        """
+        if os.sep == "/":
+            return
+        dirty = conn.execute(
+            "SELECT COUNT(*) FROM files WHERE instr(file_path, '/') > 0"
+        ).fetchone()[0]
+        if not dirty:
+            return
+
+        groups: Dict[str, List[Tuple[int, str, int, int]]] = {}
+        for row in conn.execute(
+            "SELECT id, file_path, hash_version, thumbnail_path FROM files"
+        ):
+            row_id, path, version, thumbnail = row
+            if not path:
+                continue
+            key = os.path.normpath(path)
+            groups.setdefault(key, []).append(
+                (row_id, path, int(version or 0), 1 if thumbnail else 0)
+            )
+
+        deletes: List[Tuple[int]] = []
+        updates: List[Tuple[str, int]] = []
+        for key, members in groups.items():
+            # Keep the row that is most useful: newest signature version, then
+            # one that still has a thumbnail, then the most recent insert.
+            members.sort(key=lambda item: (item[2], item[3], item[0]), reverse=True)
+            keep_id, keep_path = members[0][0], members[0][1]
+            deletes.extend((item[0],) for item in members[1:])
+            if keep_path != key:
+                updates.append((key, keep_id))
+
+        if deletes:
+            conn.executemany("DELETE FROM files WHERE id = ?", deletes)
+        if updates:
+            conn.executemany("UPDATE files SET file_path = ? WHERE id = ?", updates)
+
+    # ------------------------------------------------------------------
+    # Writes
+    # ------------------------------------------------------------------
+    def store_file_hashes(self, records: Iterable[Dict]) -> int:
+        """Upsert many rows in one transaction; preserves thumbnail_path."""
+        rows = []
+        now = datetime.now().isoformat()
+        for record in records:
+            metadata = record.get("metadata") or {}
+            rows.append(
+                (
+                    os.path.normpath(record["file_path"]),
+                    record["file_hash"],
+                    metadata.get("size", record.get("size", 0)),
+                    metadata.get("modified", record.get("modified", "")),
+                    metadata.get("created", record.get("created", "")),
+                    now,
+                    json.dumps(metadata),
+                    HASH_VERSION,
+                    int(metadata.get("duration_ms", 0) or 0),
+                )
+            )
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(_UPSERT, rows)
+            conn.commit()
+        return len(rows)
+
+    def store_file_hash(self, file_path: str, file_hash: str, file_info: Dict) -> None:
+        """Single-row convenience wrapper."""
+        self.store_file_hashes(
+            [{"file_path": file_path, "file_hash": file_hash, "metadata": file_info}]
+        )
+
+    def store_file_thumbnail(self, file_path: str, thumbnail_path: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE files SET thumbnail_path = ? WHERE file_path = ?",
+                (thumbnail_path, os.path.normpath(file_path)),
+            )
+            conn.commit()
+
+    # ------------------------------------------------------------------
+    # Reads
+    # ------------------------------------------------------------------
+    def get_cached_hashes(
+        self, directory: Optional[str] = None, hash_version: Optional[int] = None
+    ) -> Dict[str, Tuple[str, str, int, int]]:
+        """One query returning ``path -> (hash, modified, size, version)``.
+
+        ``directory`` restricts the load to one subtree so scanning a small
+        folder does not pull a 186k-row cache into memory. ``hash_version``
+        filters in SQL, which keeps the library-wide merge cheap even when the
+        cache still holds thousands of legacy signatures.
+        """
+        query = (
+            "SELECT file_path, file_hash, file_modified, file_size, hash_version "
+            "FROM files WHERE file_hash IS NOT NULL"
+        )
+        params: List = []
+        if hash_version is not None:
+            query += " AND hash_version = ?"
+            params.append(int(hash_version))
+        if directory:
+            prefix = os.path.normpath(os.path.abspath(directory)).rstrip(os.sep) + os.sep
+            escaped = (
+                prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            )
+            # Rows written by older releases may still contain '/', so compare
+            # on a normalised copy of the column instead of the raw value.
+            column = (
+                f"replace(file_path, '/', '{os.sep}')" if os.sep != "/" else "file_path"
+            )
+            query += f" AND {column} LIKE ? ESCAPE '!'"
+            params.append(escaped + "%")
+
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return {
+            path: (file_hash, modified or "", int(size or 0), int(version or 0))
+            for path, file_hash, modified, size, version in rows
+        }
+
     def get_file_hash(self, file_path: str) -> Optional[str]:
-        """Get cached hash for a file if it exists and is still valid"""
-        try:
-            # Check if file still exists and hasn't been modified
-            if not os.path.exists(file_path):
-                self._remove_file(file_path)
-                return None
-            
-            file_stat = os.stat(file_path)
-            current_modified = datetime.fromtimestamp(file_stat.st_mtime).isoformat()
-            current_size = file_stat.st_size
-            
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                
-                cursor.execute('''
-                    SELECT file_hash, file_modified, file_size 
-                    FROM files 
-                    WHERE file_path = ?
-                ''', (file_path,))
-                
-                result = cursor.fetchone()
-                if result:
-                    stored_hash, stored_modified, stored_size = result
-                    
-                    # Check if file hasn't been modified
-                    if (stored_modified == current_modified and 
-                        stored_size == current_size):
-                        return stored_hash
-                    else:
-                        # File was modified, remove old entry
-                        self._remove_file(file_path)
-                        
-                return None
-                
-        except Exception as e:
-            print(f"Error getting file hash for {file_path}: {e}")
+        """Cached hash for an unchanged file on the current hash version."""
+        if not os.path.exists(file_path):
             return None
-    
-    def store_file_thumbnail(self, file_path: str, thumbnail_path: str):
-        """Store thumbnail path for a file"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                
-                cursor.execute('''
-                    UPDATE files 
-                    SET thumbnail_path = ?
-                    WHERE file_path = ?
-                ''', (thumbnail_path, file_path))
-                
-                conn.commit()
-                
-        except Exception as e:
-            print(f"Error storing thumbnail for {file_path}: {e}")
-    
+            stat = os.stat(file_path)
+        except OSError:
+            return None
+        modified = datetime.fromtimestamp(stat.st_mtime).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT file_hash, file_modified, file_size, hash_version "
+                "FROM files WHERE file_path = ?",
+                (os.path.normpath(file_path),),
+            ).fetchone()
+        if not row:
+            return None
+        file_hash, stored_modified, stored_size, version = row
+        if (
+            stored_modified == modified
+            and int(stored_size or 0) == stat.st_size
+            and int(version or 0) == HASH_VERSION
+        ):
+            return file_hash
+        return None
+
     def get_file_thumbnail(self, file_path: str) -> Optional[str]:
-        """Get thumbnail path for a file"""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                
-                cursor.execute('''
-                    SELECT thumbnail_path 
-                    FROM files 
-                    WHERE file_path = ?
-                ''', (file_path,))
-                
-                result = cursor.fetchone()
-                if result and result[0]:
-                    thumbnail_path = result[0]
-                    # Check if thumbnail still exists
-                    if os.path.exists(thumbnail_path):
-                        return thumbnail_path
-                    else:
-                        # Thumbnail missing, clear the reference
-                        self.store_file_thumbnail(file_path, "")
-                        
-                return None
-                
-        except Exception as e:
-            print(f"Error getting thumbnail for {file_path}: {e}")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT thumbnail_path FROM files WHERE file_path = ?",
+                (os.path.normpath(file_path),),
+            ).fetchone()
+        if not row or not row[0]:
             return None
-    
-    def store_duplicate_group(self, duplicates: List[Tuple[str, str, float]]):
-        """Store a group of duplicates"""
-        try:
-            if not duplicates:
-                return
-            
-            # Create a group hash from all files in the group
-            file_paths = set()
-            for file1, file2, _ in duplicates:
-                file_paths.add(file1)
-                file_paths.add(file2)
-            
-            group_hash = hashlib.md5(
-                "|".join(sorted(file_paths)).encode()
-            ).hexdigest()
-            
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                
-                # Clear existing duplicates for this group
-                cursor.execute('''
-                    DELETE FROM duplicate_groups 
-                    WHERE group_hash = ?
-                ''', (group_hash,))
-                
-                # Insert new duplicates
-                scan_date = datetime.now().isoformat()
-                for file1, file2, similarity in duplicates:
-                    cursor.execute('''
-                        INSERT INTO duplicate_groups 
-                        (group_hash, file1_path, file2_path, similarity_score, scan_date)
-                        VALUES (?, ?, ?, ?, ?)
-                    ''', (group_hash, file1, file2, similarity, scan_date))
-                
-                conn.commit()
-                
-        except Exception as e:
-            print(f"Error storing duplicate group: {e}")
-    
-    def get_all_files(self) -> List[Dict]:
-        """Get all files from database"""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                
-                cursor.execute('''
-                    SELECT file_path, file_hash, file_size, file_modified, 
-                           thumbnail_path, scan_date, metadata
-                    FROM files
-                    ORDER BY file_path
-                ''')
-                
-                results = []
-                for row in cursor.fetchall():
-                    metadata = {}
+        if os.path.exists(row[0]):
+            return row[0]
+        self.store_file_thumbnail(file_path, "")
+        return None
+
+    def get_metadata_map(self, file_paths: Iterable[str]) -> Dict[str, Dict]:
+        """Metadata for the given paths, in chunks small enough for SQLite.
+
+        Rows written by older versions carry no size in their JSON blob, so the
+        ``file_size`` column is merged in as a fallback. Without it the quality
+        score is 0 for every file and "keep the best copy" picks arbitrarily.
+        """
+        paths = list(dict.fromkeys(os.path.normpath(p) for p in file_paths))
+        result: Dict[str, Dict] = {}
+        with self._connect() as conn:
+            for start in range(0, len(paths), 800):
+                chunk = paths[start : start + 800]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT file_path, metadata, file_size FROM files "
+                    f"WHERE file_path IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for path, raw, file_size in rows:
                     try:
-                        metadata = json.loads(row[6]) if row[6] else {}
-                    except:
-                        pass
-                        
-                    results.append({
-                        'file_path': row[0],
-                        'file_hash': row[1],
-                        'file_size': row[2],
-                        'file_modified': row[3],
-                        'thumbnail_path': row[4],
-                        'scan_date': row[5],
-                        'metadata': metadata
-                    })
-                
-                return results
-                
-        except Exception as e:
-            print(f"Error getting all files: {e}")
-            return []
-    
+                        data = json.loads(raw) if raw else {}
+                    except (TypeError, ValueError):
+                        data = {}
+                    if not isinstance(data, dict):
+                        data = {}
+                    if file_size and not (data.get("size") or data.get("file_size")):
+                        data["size"] = int(file_size)
+                        data["file_size"] = int(file_size)
+                    result[path] = data
+        return result
+
+    def get_all_files(self) -> List[Dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT file_path, file_hash, file_size, file_modified,
+                       thumbnail_path, scan_date, metadata, duration_ms
+                FROM files ORDER BY file_path
+                """
+            ).fetchall()
+
+        files = []
+        for row in rows:
+            try:
+                metadata = json.loads(row[6]) if row[6] else {}
+            except (TypeError, ValueError):
+                metadata = {}
+            files.append(
+                {
+                    "file_path": row[0],
+                    "file_hash": row[1],
+                    "file_size": row[2],
+                    "file_modified": row[3],
+                    "thumbnail_path": row[4],
+                    "scan_date": row[5],
+                    "metadata": metadata,
+                    "duration_ms": row[7],
+                }
+            )
+        return files
+
     def get_files_count(self) -> int:
-        """Get total number of files in database"""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute('SELECT COUNT(*) FROM files')
-                result = cursor.fetchone()
-                return result[0] if result else 0
-        except:
-            return 0
-    
-    def get_duplicates_count(self) -> int:
-        """Get total number of duplicate pairs"""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute('SELECT COUNT(*) FROM duplicate_groups')
-                result = cursor.fetchone()
-                return result[0] if result else 0
-        except:
-            return 0
-    
-    def clear_all(self):
-        """Clear all data from database"""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute('DELETE FROM duplicate_groups')
-                cursor.execute('DELETE FROM files')
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+
+    # ------------------------------------------------------------------
+    # Maintenance
+    # ------------------------------------------------------------------
+    def clear_all(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM files")
+            conn.commit()
+
+    def remove_file(self, file_path: str) -> None:
+        """Drop a row and its cached thumbnail (never touches the video)."""
+        thumbnail_path = self.get_file_thumbnail(file_path)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM files WHERE file_path = ?", (file_path,))
+            conn.commit()
+        if thumbnail_path and os.path.exists(thumbnail_path):
+            try:
+                os.remove(thumbnail_path)
+            except OSError:
+                pass
+
+    # Backwards-compatible private alias used by the GUI.
+    _remove_file = remove_file
+
+    def cleanup_missing_files(self) -> Tuple[int, int]:
+        """Remove rows for deleted files and orphaned thumbnails."""
+        files = self.get_all_files()
+        missing = [f["file_path"] for f in files if not os.path.exists(f["file_path"])]
+        valid_thumbnails = [
+            f["thumbnail_path"]
+            for f in files
+            if f["thumbnail_path"] and os.path.exists(f["thumbnail_path"])
+        ]
+
+        if missing:
+            with self._connect() as conn:
+                conn.executemany(
+                    "DELETE FROM files WHERE file_path = ?",
+                    [(path,) for path in missing],
+                )
                 conn.commit()
-        except Exception as e:
-            print(f"Error clearing database: {e}")
-    
-    def _remove_file(self, file_path: str):
-        """Remove file from database"""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute('DELETE FROM files WHERE file_path = ?', (file_path,))
-                cursor.execute('DELETE FROM duplicate_groups WHERE file1_path = ? OR file2_path = ?', 
-                             (file_path, file_path))
-                conn.commit()
-        except Exception as e:
-            print(f"Error removing file {file_path}: {e}")
-    
-    def cleanup_missing_files(self):
-        """Remove entries for files that no longer exist"""
-        try:
-            files = self.get_all_files()
-            removed_count = 0
-            
-            for file_info in files:
-                file_path = file_info['file_path']
-                if not os.path.exists(file_path):
-                    self._remove_file(file_path)
-                    removed_count += 1
-            
-            print(f"Cleaned up {removed_count} missing files from database")
-            
-        except Exception as e:
-            print(f"Error during cleanup: {e}")
+
+        orphaned = self._cleanup_orphaned_thumbnails(valid_thumbnails)
+        return len(missing), orphaned
+
+    @staticmethod
+    def _thumbnail_dir() -> str:
+        return THUMBNAIL_DIR
+
+    def _cleanup_orphaned_thumbnails(self, valid_thumbnails: Iterable[str]) -> int:
+        thumbnail_dir = self._thumbnail_dir()
+        if not os.path.isdir(thumbnail_dir):
+            return 0
+
+        keep = {os.path.basename(path) for path in valid_thumbnails if path}
+        removed = 0
+        for filename in os.listdir(thumbnail_dir):
+            if not filename.endswith(".jpg") or filename in keep:
+                continue
+            try:
+                os.remove(os.path.join(thumbnail_dir, filename))
+                removed += 1
+            except OSError:
+                pass
+        return removed

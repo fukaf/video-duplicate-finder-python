@@ -4,18 +4,12 @@ opencv-python>=4.8.0
 Pillow>=10.0.0
 imagehash>=4.3.1
 
-# GUI framework (tkinter is built-in)
-# Pillow is needed for thumbnail display in tkinter
+# GUI framework (tkinter is bundled with CPython)
+# Database (sqlite3 is bundled with CPython)
+# Recycle-bin deletion uses the Windows API via ctypes (no extra package)
 
-# Database (sqlite3 is built-in with Python)
-
-# Video processing utilities (optional, for advanced features)
-# moviepy>=1.0.3
-
-# Development and testing
+# Testing
 pytest>=7.0.0
-black>=23.0.0
-flake8>=6.0.0
 
-# Progress bars for CLI
-tqdm>=4.65.0
+# Packaging (only needed to build VideoDuplicateFinder.exe)
+pyinstaller>=6.0

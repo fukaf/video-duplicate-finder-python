@@ -5,22 +5,22 @@ Fast and efficient video duplicate detection for large collections
 """
 
 import sys
-import os
 from pathlib import Path
 
 # Add src to path for relative imports
 src_path = Path(__file__).parent
 sys.path.insert(0, str(src_path))
 
+
 def main():
     """Main entry point for the application"""
     try:
         from gui.main_window import MainWindow
-        
+
         print("Starting Video Duplicate Finder...")
         app = MainWindow()
         app.run()
-        
+
     except ImportError as e:
         print(f"Import error: {e}")
         print("Please ensure all dependencies are installed:")
@@ -29,6 +29,7 @@ def main():
     except Exception as e:
         print(f"Error starting application: {e}")
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

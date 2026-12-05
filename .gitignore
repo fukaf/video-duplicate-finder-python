@@ -51,10 +51,17 @@ logs/
 *.temp
 temp/
 
+# Quarantine (recoverable deletions + manifest)
+.quarantine/
+
 # Database files
 *.db
+*.db.bak*
 *.sqlite
 *.sqlite3
+
+# Local agent workspace data (per-machine, never shared)
+.workbuddy-ai/
 
 # Video duplicate finder specific
 # Cache files for video hashes
@@ -90,6 +97,7 @@ MANIFEST
 # PyInstaller
 *.manifest
 *.spec
+!main.spec
 
 # Unit test / coverage reports
 htmlcov/
